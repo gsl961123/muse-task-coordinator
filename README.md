@@ -206,3 +206,4 @@ python3 -m unittest discover -s tests
 ## 📜 许可证与著作权
 
 本项目采用 [MIT License](LICENSE)：欢迎克隆、部署、修改与再分发使用；**须保留著作权声明**——再分发时须在副本或重要部分中保留 `Copyright (c) 2026 jimu2000` 与 MIT 许可声明，不得删除或冒充原作者。
+
