@@ -346,7 +346,7 @@ const RESERVED_WORKER_NAMES = new Set(["owner", "all", "system"]);
 const isReservedWorkerName = (n) =>
   typeof n === "string" && RESERVED_WORKER_NAMES.has(n.toLowerCase());
 // ===== 配置区结束 =====
-const VERSION = "0.7.63";
+const VERSION = "0.7.66";
 // One-click deploy button pinned at the very top (board topbar + login).
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/jimu2000/muse-task-coordinator/tree/main/cloudflare-worker";
 const DEPLOY_BTN = `<a class=deploy-btn href="${DEPLOY_URL}" target=_blank rel=noopener title="Deploy to Cloudflare（一键部署）">☁️ Deploy to Cloudflare</a>`;
@@ -733,6 +733,39 @@ function parseChatCommand(text, links, workers) {
   if (!url) return null;
   return { action: "open_url", worker, url };
 }
+// Mention-targeted wake (anti-spam): owner broadcast only wakes
+// members named in the text (@lao-2 / 老二 / @老四 ...). Aliases
+// resolve to whichever internal name is actually registered
+// (lao-N in Lin's hub, muse-N/muse-main upstream). "全体/所有人/
+// @all" wakes everyone; no mention wakes only the leader
+// (lao-1/muse-main) who organises the others via tasks.
+const WAKE_ALIASES = [
+  [["lao-1", "muse-main", "老大"], ["lao-1", "muse-main"]],
+  [["lao-2", "muse-2", "老二"], ["lao-2", "muse-2"]],
+  [["lao-3", "muse-3", "老三"], ["lao-3", "muse-3"]],
+  [["lao-4", "muse-4", "老四"], ["lao-4", "muse-4"]],
+  [["lao-5", "muse-5", "老五"], ["lao-5", "muse-5"]],
+];
+function mentionedWorkers(text, registered) {
+  const t = String(text || "");
+  if (/@all\b|全体|所有人|大家都/.test(t)) return [...registered];
+  const out = [];
+  for (const [aliases, candidates] of WAKE_ALIASES) {
+    const hit = aliases.some(a => a.startsWith("老")
+      ? t.includes(a)
+      : new RegExp("@" + a.replace(/-/g, "\\-") + "\\b", "i").test(t));
+    if (!hit) continue;
+    const name = candidates.find(c => registered.includes(c));
+    if (name && !out.includes(name)) out.push(name);
+  }
+  // @<exact registered name> for custom-named members.
+  for (const m of t.matchAll(/@([\w\-\u4e00-\u9fff]+)/g))
+    if (registered.includes(m[1]) && !out.includes(m[1]))
+      out.push(m[1]);
+  return out;
+}
+const leaderOf = (registered) =>
+  ["lao-1", "muse-main"].find(c => registered.includes(c)) || "";
 
 // Reverse-proxy subpath (nginx location /muse/ sets
 // X-Forwarded-Prefix: /muse): board-internal absolute URLs
@@ -4477,7 +4510,7 @@ export class CoordinatorHub {
     for (const t of tasks) {
       if (!(t.context || "").startsWith("owner_chat_wake")) continue;
       if (!["pending", "input_required"].includes(t.status)) continue;
-      if (now() - (t.updated_at || t.created_at) < 180) continue;
+      if (now() - (t.updated_at || t.created_at) < 600) continue;
       dirty = true;
       if ((t.retries || 0) >= 3) {
         t.status = "failed"; t.finished_at = now();
@@ -4487,7 +4520,7 @@ export class CoordinatorHub {
       } else {
         t.status = "pending"; t.claimed_by = ""; t.claim_id = "";
         t.input_request = null; t.retries = (t.retries || 0) + 1;
-        t.created_at = now(); t.updated_at = now();
+        t.updated_at = now();
         t.deadline_at = now() + 300; t.stale_notified = false;
         this.record(events, "wake_requeued", t.id,
           t.assigned_worker || "", { retries: t.retries });
@@ -5675,7 +5708,7 @@ export class CoordinatorHub {
       return json({ ok: true, worker, revoked });
     });
   }
-  async handleEnrollRevoke(principal, body, cfg) {
+  async handleEnrollRevoke(principal, body, cfg, deleteMember = false) {
     // Owner revokes a worker completely (H2): the enrolled token
     // dies immediately AND any pending preauthorization and
     // unused pairing codes for the name are voided in the same
@@ -5737,6 +5770,17 @@ export class CoordinatorHub {
         }
       }
       if (index.pending[worker]) delete index.pending[worker];
+      // Delete-member (v0.7.66): also drop the worker card so
+      // the member leaves the table; revoke alone leaves it.
+      let deleted = false;
+      if (deleteMember) {
+        const workers = await this.loadWorkers();
+        if (workers[worker]) {
+          delete workers[worker];
+          entries.workers = workers;
+          deleted = true;
+        }
+      }
       let locksReleased = 0;
       const locks = await this.state.storage.get("extras:locks");
       if (isObj(locks)) {
@@ -5747,21 +5791,23 @@ export class CoordinatorHub {
         }
         if (locksReleased) entries["extras:locks"] = kept;
       }
-      if (revoked || preauthRevoked || codesRevoked ||
+      if (revoked || preauthRevoked || codesRevoked || deleted ||
           locksReleased || entries["enroll:preauth:" + worker] ||
           Object.keys(entries).some(k =>
             k.startsWith("enroll:code:"))) {
         entries["enroll:index"] = index;
         const events = await this.loadEvents();
-        this.record(events, "enroll_revoked", "", worker,
-          { preauth_revoked: preauthRevoked,
+        this.record(events,
+          deleteMember ? "worker_deleted" : "enroll_revoked",
+          "", worker,
+          { deleted, preauth_revoked: preauthRevoked,
             codes_revoked: codesRevoked,
             locks_released: locksReleased,
             env_token_still_valid: envTokenStillValid });
         await this.persist(events, entries, deletes);
         this._enrollNames = index.workers;
       }
-      return json({ ok: true, worker, revoked,
+      return json({ ok: true, worker, revoked, deleted,
         preauth_revoked: preauthRevoked,
         codes_revoked: codesRevoked,
         locks_released: locksReleased,
@@ -6193,6 +6239,217 @@ export class CoordinatorHub {
     }
     return false;
   }
+  // -- sealed secrets (v0.7.66, Python parity): ciphertext only.
+  // Private keys/plaintext never reach the hub; bound identities
+  // only (owner/worker), shared/anon cannot register/send/receive.
+  secretIdentity(principal) {
+    if (principal.role === "owner") return "owner";
+    if (principal.role === "worker" &&
+        !isReservedWorkerName(principal.name)) return principal.name;
+    return "";
+  }
+  secretMeta(rec) {
+    const { id, from, to, label, alg, recipient_fp, created_at,
+      expires_at, burn_after_fetch, fetched_at } = rec;
+    return { id, from, to, label, alg, recipient_fp, created_at,
+      expires_at, burn_after_fetch, fetched_at };
+  }
+  b64Strict(s) {
+    if (typeof s !== "string" || !s ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(s) || s.length % 4) return null;
+    try { const u = b64decode(s);
+      return b64encode(u) === s ? u : null; } catch { return null; }
+  }
+  async sealedIndex() {
+    const idx = await this.state.storage.get("sealed-index");
+    return Array.isArray(idx) ? idx.filter(
+      x => typeof x === "string") : [];
+  }
+  async sealedList() {
+    const idx = await this.sealedIndex();
+    if (!idx.length) return { idx, recs: [] };
+    const got = await this.state.storage.get(
+      idx.map(id => "sealed:" + id));
+    const recs = [...got.values()].filter(r => r && r.id);
+    return { idx, recs };
+  }
+  async sealedPurge() {
+    const { idx, recs } = await this.sealedList();
+    const t = now();
+    const dead = recs.filter(r => (r.expires_at || 0) <= t)
+      .map(r => r.id);
+    const liveIds = new Set(recs.filter(
+      r => (r.expires_at || 0) > t).map(r => r.id));
+    const nextIdx = idx.filter(id => liveIds.has(id));
+    if (dead.length || nextIdx.length !== idx.length) {
+      await this.state.storage.put("sealed-index", nextIdx);
+      if (dead.length) await this.state.storage.delete(
+        dead.map(id => "sealed:" + id));
+    }
+    return recs.filter(r => liveIds.has(r.id));
+  }
+  async handleSecretPubkeyPost(principal, body) {
+    const me = this.secretIdentity(principal);
+    if (!me) return json({ error:
+      "bound worker/owner identity required" }, 403);
+    const pub = this.b64Strict(body.public_key);
+    if (!pub || pub.length !== 32 || !pub.some(x => x))
+      return json({ error:
+        "public_key must be base64 32 bytes" }, 400);
+    const rec = { worker: me, public_key: b64encode(pub),
+      fingerprint: await sha256Hex(pub), updated_at: now() };
+    const events = await this.loadEvents();
+    this.record(events, "secret_pubkey_registered", "", me, {});
+    await this.persist(events,
+      { ["sealed-pubkey:" + me]: rec });
+    return json({ ok: true, ...rec }, 201);
+  }
+  async handleSecretPubkeyGet(principal, url) {
+    if (!this.secretIdentity(principal)) return json({ error:
+      "bound worker/owner identity required" }, 403);
+    const worker = (url.searchParams.get("worker") || "").trim();
+    if (!worker) {
+      const listed = await this.state.storage.list(
+        { prefix: "sealed-pubkey:" });
+      return json({ ok: true, pubkeys: [...listed.values()]
+        .filter(r => r && r.worker)
+        .map(r => ({ worker: r.worker,
+          fingerprint: r.fingerprint, updated_at: r.updated_at })) });
+    }
+    const rec = await this.state.storage.get(
+      "sealed-pubkey:" + worker);
+    if (!rec) return json({ error: "no public key for " + worker +
+      "; recipient must run secret-hub.py keygen" }, 404);
+    return json({ ok: true, ...rec });
+  }
+  async handleSecretSend(principal, body) {
+    const me = this.secretIdentity(principal);
+    if (!me) return json({ error:
+      "bound worker/owner identity required" }, 403);
+    const to = String(body.to || "").trim();
+    const label = String(body.label || "").trim();
+    if (!to || to === "all" || to.startsWith("thread:") ||
+        !(await this.chatKnownRecipient(to)))
+      return json({ error: "unknown recipient" }, 400);
+    if (to === me) return json({ error:
+      "cannot seal a secret to yourself" }, 400);
+    if (!label || label.length > 80 || containsSecret(
+        { label }, [this.env.COORDINATOR_OWNER_TOKEN,
+          this.env.COORDINATOR_TOKEN].filter(Boolean), false))
+      return json({ error: "label required, <=80 chars, " +
+        "no credentials in label" }, 400);
+    if (body.alg !== "x25519-hkdf-sha256-chacha20poly1305")
+      return json({ error: "unsupported alg" }, 400);
+    if (body.from != null && String(body.from) !== me)
+      return json({ error: "from must match your identity" }, 403);
+    const pubRec = await this.state.storage.get(
+      "sealed-pubkey:" + to);
+    if (!pubRec) return json({ error: "no public key for " + to +
+      "; recipient must run secret-hub.py keygen" }, 404);
+    if (body.recipient_fp !== pubRec.fingerprint)
+      return json({ error: "recipient_fp does not match the " +
+        "registered public key; re-fetch it" }, 409);
+    const epk = this.b64Strict(body.epk);
+    const nonce = this.b64Strict(body.nonce);
+    const ct = this.b64Strict(body.ciphertext);
+    if (!epk || epk.length !== 32 || !epk.some(x => x) ||
+        !nonce || nonce.length !== 12 || !ct ||
+        ct.length <= 16 || ct.length > 64 * 1024 + 16)
+      return json({ error: "bad sealed package fields/size" }, 400);
+    const ttl = body.ttl_seconds ?? 86400;
+    if (!Number.isInteger(ttl) || ttl < 60 || ttl > 7 * 86400)
+      return json({ error:
+        "ttl_seconds must be int 60..604800" }, 400);
+    const burn = body.burn_after_fetch ?? true;
+    if (typeof burn !== "boolean")
+      return json({ error:
+        "burn_after_fetch must be boolean" }, 400);
+    const pending = await this.sealedPurge();
+    if (pending.filter(r => r.to === to).length >= 50 ||
+        pending.filter(r => r.from === me).length >= 50)
+      return json({ error:
+        "too many pending sealed packages" }, 429);
+    const t = now();
+    const rec = { id: uid(), from: me, to, label, alg: body.alg,
+      epk: b64encode(epk), nonce: b64encode(nonce),
+      ciphertext: b64encode(ct),
+      recipient_fp: pubRec.fingerprint, created_at: t,
+      expires_at: t + ttl, burn_after_fetch: burn,
+      fetched_at: null };
+    const idx = await this.sealedIndex();
+    idx.push(rec.id);
+    const events = await this.loadEvents();
+    this.record(events, "secret_sent", "", me,
+      { to, secret_id: rec.id });
+    await this.persist(events,
+      { ["sealed:" + rec.id]: rec, "sealed-index": idx });
+    // Private DM notice only (label + id, never plaintext).
+    await this.storeChat({ id: uid(),
+      thread_id: [me, to].sort().join(":"), from: me, to,
+      file_ids: [], links: [], reply_to: "", ts: now(),
+      read_by: {}, text: "🔐 加密包已送达（标签：" + label +
+        "，id=" + rec.id + "）。用 scripts/secret-hub.py fetch " +
+        "本地解密；明文不进群聊、中枢只有密文。" });
+    return json({ ok: true, secret: this.secretMeta(rec) }, 201);
+  }
+  async handleSecretList(principal) {
+    const me = this.secretIdentity(principal);
+    if (!me) return json({ error:
+      "bound worker/owner identity required" }, 403);
+    const recs = (await this.sealedPurge())
+      .sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+    return json({ ok: true,
+      received: recs.filter(r => r.to === me)
+        .map(r => this.secretMeta(r)),
+      sent: recs.filter(r => r.from === me)
+        .map(r => this.secretMeta(r)) });
+  }
+  async handleSecretFetch(principal, id) {
+    const me = this.secretIdentity(principal);
+    if (!me) return json({ error:
+      "bound worker/owner identity required" }, 403);
+    const rec = /^[a-f0-9]{32}$/.test(id)
+      ? await this.state.storage.get("sealed:" + id) : null;
+    if (!rec) return json({ error: "sealed package not found " +
+      "(burned, expired or never existed)" }, 404);
+    if (rec.to !== me) return json({ error:
+      "only the named recipient can fetch" }, 403);
+    const idx = (await this.sealedIndex()).filter(x => x !== id);
+    if ((rec.expires_at || 0) <= now()) {
+      await this.state.storage.put("sealed-index", idx);
+      await this.state.storage.delete("sealed:" + id);
+      return json({ error: "sealed package expired" }, 410);
+    }
+    const events = await this.loadEvents();
+    this.record(events, "secret_fetched", "", me,
+      { from: rec.from, secret_id: id });
+    if (rec.burn_after_fetch) {
+      // Burn before responding: one fetch only.
+      await this.persist(events, { "sealed-index": idx },
+        ["sealed:" + id]);
+    } else {
+      rec.fetched_at = now();
+      await this.persist(events, { ["sealed:" + id]: rec });
+    }
+    return json({ ok: true, secret: rec });
+  }
+  async handleSecretDelete(principal, id) {
+    const me = this.secretIdentity(principal);
+    const rec = /^[a-f0-9]{32}$/.test(id)
+      ? await this.state.storage.get("sealed:" + id) : null;
+    if (!rec) return json({ error:
+      "sealed package not found" }, 404);
+    if (me !== "owner" && me !== rec.from && me !== rec.to)
+      return json({ error:
+        "only sender, recipient or owner can revoke" }, 403);
+    const idx = (await this.sealedIndex()).filter(x => x !== id);
+    const events = await this.loadEvents();
+    this.record(events, "secret_revoked", "", me,
+      { secret_id: id });
+    await this.persist(events, { "sealed-index": idx },
+      ["sealed:" + id]);
+    return json({ ok: true, deleted: id });
+  }
   async handleChatSend(principal, body) {
     const from = await this.chatIdentity(principal, body.from);
     if (!from) return json({ error: "unknown or mismatched sender" }, 403);
@@ -6256,6 +6513,22 @@ export class CoordinatorHub {
       reply_to: /^[a-f0-9]{32}$/.test(String(body.reply_to || ""))
         ? String(body.reply_to) : "",
       ts: now(), read_by: {} };
+    // Duplicate-reply guard (anti-spam): a member re-sending the
+    // identical text to the same audience within 10 minutes
+    // (retry loops / double claim) gets the original message
+    // back instead of flooding the group chat.
+    if (from !== "owner" && from !== "system" && text.trim() &&
+        !fileIds.length) {
+      const { chat } = await this.loadChatCache();
+      const norm = text.trim().replace(/\s+/g, " ");
+      for (const m of chat.values()) {
+        if (m.from === from && m.to === to &&
+            now() - (m.ts || 0) < 600 &&
+            String(m.text || "").trim().replace(/\s+/g, " ") === norm)
+          return json({ ok: true, message: m, command: null,
+            wake_tasks: [], deduped: true }, 200);
+      }
+    }
     // File ACL (v0.7.62): narrow attached files to this message's
     // audience (union across messages; "all" only if broadcast).
     for (const fid of fileIds) {
@@ -6367,8 +6640,19 @@ export class CoordinatorHub {
         ...Object.keys(await this.loadWorkers()),
         ...Object.keys(this.config().identities),
         ...(await this.enrolledNames())])];
-      let recipients = wakeTo.includes("all") ? registered
-        : wakeTo.filter(x => registered.includes(x));
+      let recipients;
+      if (wakeTo.includes("all")) {
+        // Anti-spam: broadcast wakes only mentioned members;
+        // no mention => leader only, who organises via tasks.
+        // No leader registered => fall back to everyone so the
+        // message is never silently dropped.
+        const mentioned = mentionedWorkers(text, registered);
+        const leader = leaderOf(registered);
+        recipients = mentioned.length ? mentioned
+          : leader ? [leader] : registered;
+      } else {
+        recipients = wakeTo.filter(x => registered.includes(x));
+      }
       // Test identities (verify-*) never execute owner commands;
       // waking them only pollutes pending counts (v0.7.33).
       recipients = recipients.filter(x => !/^verify-/.test(x));
@@ -7244,12 +7528,11 @@ export class CoordinatorHub {
           !task.assigned_worker) continue;
       const age = ts - (task.created_at || ts);
       if (age > 300 && !(task.id in wakeEscalated)) {
+        // Anti-spam: no system chat escalation for unclaimed
+        // wakes (it flooded the group chat). Record silently;
+        // the leader sees pending wakes on the board/tasks.
         wakeEscalated[task.id] = ts;
         changed = true;
-        await sysMsg(`🚨 唤醒未领取升级：${task.assigned_worker} ` +
-          `的唤醒任务 ${task.id.slice(0, 8)} 已等待 ` +
-          `${Math.floor(age / 60)} 分钟未领取，请检查该成员` +
-          "轮询/登录态。");
       }
     }
     for (const tid of Object.keys(wakeEscalated))
@@ -7408,9 +7691,16 @@ export class CoordinatorHub {
         url.pathname !== "/api/threads" &&
         url.pathname !== "/api/locks" &&
         url.pathname !== "/api/skills" &&
+        url.pathname !== "/api/secrets" &&
+        url.pathname !== "/api/secrets/pubkey" &&
+        !url.pathname.startsWith("/api/secrets/") &&
         !url.pathname.startsWith("/api/files/") &&
         !this.ownerAuthorized(principal))
       return json({ error: "owner token required" }, 403);
+    if (req.method === "DELETE" &&
+        url.pathname.startsWith("/api/secrets/"))
+      return this.handleSecretDelete(principal,
+        url.pathname.slice("/api/secrets/".length));
     if (req.method === "DELETE" && url.pathname.startsWith("/api/files/"))
       return this.handleFileDelete(principal, url);
     if (req.method === "POST" && url.pathname === "/api/files") {
@@ -7577,6 +7867,9 @@ export class CoordinatorHub {
         url.pathname === "/api/enroll/revoke")
       return this.handleEnrollRevoke(principal, body, cfg);
     if (req.method === "POST" &&
+        url.pathname === "/api/workers/delete")
+      return this.handleEnrollRevoke(principal, body, cfg, true);
+    if (req.method === "POST" &&
         url.pathname === "/api/enroll/switch-package")
       return this.handleEnrollSwitchPackage(principal, body, cfg, url);
     if (req.method === "GET" && url.pathname === "/api/chat/inbox")
@@ -7609,6 +7902,20 @@ export class CoordinatorHub {
       return this.handleThreadList(principal, url);
     if (req.method === "GET" && url.pathname === "/api/skills")
       return this.handleSkillList(principal, url);
+    if (req.method === "GET" &&
+        url.pathname === "/api/secrets/pubkey")
+      return this.handleSecretPubkeyGet(principal, url);
+    if (req.method === "GET" && url.pathname === "/api/secrets")
+      return this.handleSecretList(principal);
+    if (req.method === "GET" &&
+        url.pathname.startsWith("/api/secrets/"))
+      return this.handleSecretFetch(principal,
+        url.pathname.slice("/api/secrets/".length));
+    if (req.method === "POST" &&
+        url.pathname === "/api/secrets/pubkey")
+      return this.handleSecretPubkeyPost(principal, body);
+    if (req.method === "POST" && url.pathname === "/api/secrets")
+      return this.handleSecretSend(principal, body);
     if (req.method === "POST" && url.pathname === "/api/chat")
       return this.handleChatSend(principal, body);
     if (req.method === "POST" && url.pathname === "/api/chat/read")
@@ -8136,13 +8443,14 @@ export class CoordinatorHub {
         `async function loadMembers(){const box=document.getElementById("enroll-list");if(!box)return;try{const [r1,r2]=await Promise.all([fetch("/api/enroll/status"),fetch("/api/workers")]);const d=await r1.json();if(!r1.ok)throw new Error(d.error||r1.status);const wk=((await r2.json()).workers)||[];const byName={};wk.forEach(w=>byName[w.name]=w);const enr=d.enrolled||[];const seen=new Set(enr.map(w=>w.worker));const rows=enr.map(w=>{const live=byName[w.worker]||{};return {name:w.worker,enrolled:true,online:!!live.online,presence:live.presence,offline_seconds:live.offline_seconds,caps:(live.capabilities||w.capabilities||[]),mc:live.max_concurrency||w.max_concurrency,done:live.tasks_done??"-",prio:live.dispatch_priority||0,quota:live.weekly_free_quota_percent,tier:live.quota_tier,enrolled_at:w.enrolled_at,last_seen:live.last_seen};}).concat(wk.filter(w=>!seen.has(w.name)).map(w=>({name:w.name,enrolled:false,online:!!w.online,presence:w.presence,offline_seconds:w.offline_seconds,caps:w.capabilities||[],mc:w.max_concurrency,done:w.tasks_done??"-",prio:w.dispatch_priority||0,quota:w.weekly_free_quota_percent,tier:w.quota_tier,enrolled_at:null,last_seen:w.last_seen})));
 const fmt=t=>t?escHtml(new Date(t*1000).toLocaleString()):"-";
 const pend=(d.codes||[]).filter(c=>c.state==="pending");const pre=(d.preauth||[]).filter(c=>c.state==="pending");
-box.innerHTML=(rows.length?'<div class=table-wrap><table class=data><thead><tr><th>成员<th>状态<th>能力<th>并发<th><span data-zh="优先级" data-en="Priority">优先级</span><th><span data-zh="免费额度" data-en="Free quota">免费额度</span><th><span data-zh="已完成" data-en="Done">已完成</span><th>入驻 / 最后在线<th>操作</thead><tbody>'+rows.map(w=>'<tr><td><span class="badge badge-blue">'+escHtml(w.name)+'</span>'+(w.enrolled?"":' <span class=muted>环境令牌</span>')+'</td><td>'+(w.online?'<span class="badge badge-green">在线</span>':w.presence==="alert"?'<span class="badge badge-red">🔴 离线告警 '+Math.floor((w.offline_seconds||0)/60)+'分钟</span>':'<span class="badge badge-gray">离线</span>')+'</td><td>'+escHtml((w.caps||[]).join(",")||"-")+'</td><td>'+escHtml(w.mc??"-")+'</td><td><input type=number min=-1000 max=1000 value='+escHtml(w.prio||0)+' id="prio-'+escHtml(w.name)+'" style="width:64px" title="越大越优先，0=未指定随机"> <button class="btn btn-sm" data-act="prio" data-name="'+escHtml(w.name)+'">保存</button></td><td>'+(w.quota==null?escHtml(w.tier||"unknown"):escHtml(w.quota)+"% ("+escHtml(w.tier||"")+")")+'</td><td>'+escHtml(w.done)+'</td><td class=muted>'+fmt(w.enrolled_at)+' / '+fmt(w.last_seen)+'</td><td><button class="btn btn-sm" data-act="repreauth" data-name="'+escHtml(w.name)+'">重新预授权</button> '+(w.enrolled?'<button class="btn btn-sm" data-act="revoke" data-name="'+escHtml(w.name)+'">撤销令牌</button> ':"")+'<a class="btn btn-sm" href="#concurrency">并发/改名</a></td></tr>').join("")+'</tbody></table></div>':'<p class=muted>暂无成员，去「添加新 Muse」生成第一条添加命令</p>')
+box.innerHTML=(rows.length?'<div class=table-wrap><table class=data><thead><tr><th>成员<th>状态<th>能力<th>并发<th><span data-zh="优先级" data-en="Priority">优先级</span><th><span data-zh="免费额度" data-en="Free quota">免费额度</span><th><span data-zh="已完成" data-en="Done">已完成</span><th>入驻 / 最后在线<th>操作</thead><tbody>'+rows.map(w=>'<tr><td><span class="badge badge-blue">'+escHtml(w.name)+'</span>'+(w.enrolled?"":' <span class=muted>环境令牌</span>')+'</td><td>'+(w.online?'<span class="badge badge-green">在线</span>':w.presence==="alert"?'<span class="badge badge-red">🔴 离线告警 '+Math.floor((w.offline_seconds||0)/60)+'分钟</span>':'<span class="badge badge-gray">离线</span>')+'</td><td>'+escHtml((w.caps||[]).join(",")||"-")+'</td><td>'+escHtml(w.mc??"-")+'</td><td><input type=number min=-1000 max=1000 value='+escHtml(w.prio||0)+' id="prio-'+escHtml(w.name)+'" style="width:64px" title="越大越优先，0=未指定随机"> <button class="btn btn-sm" data-act="prio" data-name="'+escHtml(w.name)+'">保存</button></td><td>'+(w.quota==null?escHtml(w.tier||"unknown"):escHtml(w.quota)+"% ("+escHtml(w.tier||"")+")")+'</td><td>'+escHtml(w.done)+'</td><td class=muted>'+fmt(w.enrolled_at)+' / '+fmt(w.last_seen)+'</td><td><button class="btn btn-sm" data-act="repreauth" data-name="'+escHtml(w.name)+'">重新预授权</button> '+(w.enrolled?'<button class="btn btn-sm" data-act="revoke" data-name="'+escHtml(w.name)+'">撤销令牌</button> ':"")+'<button class="btn btn-sm" data-act="delete" data-name="\'+escHtml(w.name)+\'">删除成员</button> <a class="btn btn-sm" href="#concurrency">并发/改名</a></td></tr>').join("")+'</tbody></table></div>':'<p class=muted>暂无成员，去「添加新 Muse」生成第一条添加命令</p>')
 +(pre.length?pre.map(c=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%"><span class="badge badge-amber">'+escHtml(c.worker)+'</span><span class=muted>预授权待领取，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期</span><button class="btn btn-sm" data-act="revoke-preauth" data-name="'+escHtml(c.worker)+'">撤销窗口</button></div>').join(""):"")
 +(pend.length?pend.map(c=>'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;max-width:100%"><span class="badge badge-amber">'+escHtml(c.worker)+'</span><span class=muted>配对码待兑换，'+escHtml(new Date(c.expires_at*1000).toLocaleString())+' 过期</span></div>').join(""):"");}catch(e){box.innerHTML='<p class=muted>成员列表读取失败：'+escHtml(e.message)+'</p>';}}
 async function loadEnrollStatus(){return loadMembers();}
-document.addEventListener("click",e=>{const b=e.target.closest("[data-act]");if(!b)return;const n=b.dataset.name;if(b.dataset.act==="prio")savePriority(n);else if(b.dataset.act==="repreauth")rePreauthMember(n);else if(b.dataset.act==="revoke")revokeMember(n);else if(b.dataset.act==="revoke-preauth")revokePreauth(n);});
+document.addEventListener("click",e=>{const b=e.target.closest("[data-act]");if(!b)return;const n=b.dataset.name;if(b.dataset.act==="prio")savePriority(n);else if(b.dataset.act==="repreauth")rePreauthMember(n);else if(b.dataset.act==="revoke")revokeMember(n);else if(b.dataset.act==="delete")deleteMember(n);else if(b.dataset.act==="revoke-preauth")revokePreauth(n);});
 async function savePriority(w){const st=document.getElementById("members-status");const v=Number(document.getElementById("prio-"+w).value);if(!Number.isInteger(v)||v<-1000||v>1000){if(st)st.textContent="优先级填 -1000..1000 整数（越大越优先，0=随机）";return;}try{await postJson("/api/workers/priority",{worker:w,priority:v});if(st)st.textContent="已设 "+w+" 优先级 "+v+(v===0?"（未指定，同档随机）":"");loadMembers();}catch(e){if(st)st.textContent="保存优先级失败："+e.message;}}
 async function revokeMember(w){if(!confirm("撤销 "+w+" 的入驻令牌？撤销后它立即 401，须重新预授权领取。"))return;const st=document.getElementById("members-status");try{const d=await postJson("/api/enroll/revoke",{worker:w});if(st)st.textContent=(d.revoked?("已撤销 "+w+" 入驻令牌"):("无入驻令牌可撤销："+w))+(d.preauth_revoked?"；预授权已作废":"")+(d.codes_revoked?"；配对码已作废 "+d.codes_revoked+" 个":"")+(d.env_token_still_valid?"；注意 env 令牌仍有效，须改中枢 secrets":"");loadMembers();}catch(e){if(st)st.textContent="撤销失败："+e.message;}}
+async function deleteMember(w){if(!confirm("删除成员 "+w+"？入驻令牌撤销、成员卡（改名/优先级/额度/计数）一并删除，从成员表移除。任务与历史保留。环境令牌成员下次心跳还会回来。"))return;const st=document.getElementById("members-status");try{const d=await postJson("/api/workers/delete",{worker:w});if(st)st.textContent="已删除成员 "+w+(d.env_token_still_valid?"（环境令牌仍有效，它下次心跳会重新出现）":"");loadMembers();}catch(e){if(st)st.textContent="删除失败："+e.message;}}
 function rePreauthMember(w){document.getElementById("enroll-worker").value=w;document.getElementById("enroll-claim").checked=true;document.getElementById("enroll-pairing").checked=false;location.hash="#add-member";createSwitchPackage();}` +
         `async function pushClientConfig(){const st=document.getElementById("cc-status");try{const d=await postJson("/api/client-config",{hub_url:document.getElementById("cc-hub").value.trim(),poll_seconds:Number(document.getElementById("cc-poll").value)||60,migrate:true});st.textContent="已下发 v"+d.version+" "+d.hub_url;}catch(e){st.textContent="下发失败："+e.message;}}
 async function revokePreauth(w){try{await postJson("/api/enroll/preauthorize/revoke",{worker:w});loadEnrollStatus();}catch(e){}}
@@ -8308,7 +8616,7 @@ async function createSwitchPackage(){const worker=document.getElementById("enrol
         `<span class=status id=manage-status></span></div>` +
         `<div class=table-wrap><table class="data tasks-table"><thead><tr><th><th>任务/管理<th>状态<th>执行者<th>结果/产物</thead>` +
         `<tbody>${rows}</tbody></table></div></div></section>` +
-        resultsHtml + chatHtml + dispatchHtml + concHtml + enrollHtml + "<section class=\"card page\" id=dag><h2 class=card-title><span data-zh=\"任务依赖图\" data-en=\"Task dependency graph\">任务依赖图</span>（上游完成下游才可领取，点节点看详情）</h2><div class=card-body><div class=row><button class=btn onclick=\"loadDag()\">刷新依赖图</button></div><div id=dag-box><p class=muted>读取中…</p></div></div></section><section class=\"card page\" id=activity><h2 class=card-title><span data-zh=\"实时活动\" data-en=\"Live activity\">实时活动</span>（每 5 秒增量追加，不整页刷新）</h2><div class=card-body><div id=activity-list style=\"max-height:60vh;overflow-y:auto;max-width:100%\"><p class=muted id=activity-empty>等待活动…</p></div><h3><span data-zh=\"定时派活\" data-en=\"Scheduled dispatch\">定时派活</span></h3><div style=\"display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:100%\"><div class=field style=\"flex:1 1 160px;min-width:0\"><label for=sched-title>标题</label><input id=sched-title style=\"width:100%;box-sizing:border-box\"></div><div class=field style=\"flex:0 1 120px;min-width:0\"><label for=sched-interval>周期（分钟）</label><input id=sched-interval type=number min=1 max=10080 value=60 style=\"width:100%;box-sizing:border-box\"></div><div class=field style=\"flex:0 1 140px;min-width:0\"><label for=sched-target>定向成员（可空）</label><input id=sched-target placeholder=\"公共池\" style=\"width:100%;box-sizing:border-box\"></div></div><div class=field><label for=sched-prompt>任务内容</label><textarea id=sched-prompt rows=3 style=\"width:100%;box-sizing:border-box\"></textarea></div><div class=row><button class=\"btn btn-primary\" onclick=\"createSchedule()\">创建定时派活</button><span class=status id=sched-status></span></div><div id=schedules-list><p class=muted>读取中…</p></div></div></section>" + "<script>" + "async function loadLocks(){const box=document.getElementById(\"locks-list\");if(!box)return;try{const r=await fetch(\"/api/locks\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const locks=d.locks||[];box.innerHTML=locks.length?'<div class=table-wrap><table class=data><thead><tr><th>资源<th>占用者<th>关联任务<th>占用自<th>过期<th>操作</thead><tbody>'+locks.map(l=>'<tr><td>'+escHtml(l.resource)+'<td>'+escHtml(l.worker)+'<td>'+(l.task_id?'<a href=\"/task/'+encodeURIComponent(l.task_id)+'\">'+escHtml(l.task_id.slice(0,8))+'</a>':\"-\")+'<td>'+escHtml(new Date(l.claimed_at*1000).toLocaleString())+'<td>'+escHtml(new Date(l.expires_at*1000).toLocaleString())+'<td><button class=\"btn btn-sm\" data-lock-release=\"'+escHtml(l.resource)+'\" data-lock-worker=\"'+escHtml(l.worker)+'\">强制释放</button></tr>').join(\"\")+\"</tbody></table></div>\":'<p class=muted>暂无资源占用。成员编辑同一文件/资源前先 POST /api/locks/claim 占锁，冲突会回报占用者。</p>';box.querySelectorAll(\"[data-lock-release]\").forEach(b=>b.addEventListener(\"click\",()=>forceReleaseLock(b.dataset.lockRelease,b.dataset.lockWorker)));}catch(e){box.innerHTML='<p class=muted>占用表读取失败：'+escHtml(e.message)+\"</p>\";}}\nasync function forceReleaseLock(resource,worker){if(!confirm(\"强制释放 \"+resource+\"（占用者 \"+worker+\"）？\"))return;try{await postJson(\"/api/locks/release\",{resource,worker});loadLocks();}catch(e){alert(\"释放失败：\"+e.message);}}\nasync function loadDag(){const box=document.getElementById(\"dag-box\");if(!box)return;try{const r=await fetch(\"/api/tasks?include_terminal=1&limit=500\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const tasks=d.tasks||[];const byId={};tasks.forEach(t=>byId[t.id]=t);const edges=[];tasks.forEach(t=>(t.depends_on||[]).forEach(dep=>{if(byId[dep])edges.push([dep,t.id]);}));if(!tasks.length){box.innerHTML='<p class=muted>暂无任务。</p>';return;}const dagNote=edges.length?\"\":'<p class=muted>暂无依赖关系，下图为当前任务孤立节点。派活时填 depends_on（上游任务 id）即可连边：上游完成下游才可领取。</p>';const involved=new Set();edges.forEach(e=>{involved.add(e[0]);involved.add(e[1]);});tasks.forEach(t=>{if(![\"done\",\"failed\",\"canceled\"].includes(t.status))involved.add(t.id);});if(!involved.size)tasks.slice(0,20).forEach(t=>involved.add(t.id));const depth={};const calc=(id,seen)=>{if(depth[id]!=null)return depth[id];if(seen.has(id))return 0;seen.add(id);const deps=(byId[id].depends_on||[]).filter(x=>byId[x]);depth[id]=deps.length?Math.max(...deps.map(x=>calc(x,seen)))+1:0;return depth[id];};[...involved].forEach(id=>calc(id,new Set()));const cols={};[...involved].forEach(id=>{(cols[depth[id]]=cols[depth[id]]||[]).push(id);});const W=220,H=66,GX=70,GY=18;const maxCol=Math.max(...Object.keys(cols).map(Number));const maxRow=Math.max(...Object.values(cols).map(c=>c.length));const pos={};Object.entries(cols).forEach(([c,ids])=>ids.forEach((id,i)=>pos[id]={x:10+Number(c)*(W+GX),y:10+i*(H+GY)}));const color={done:\"#16a34a\",running:\"#2563eb\",pending:\"#d97706\",failed:\"#dc2626\",canceled:\"#6b7280\",input_required:\"#9333ea\"};let svg='<svg width=\"'+(20+(maxCol+1)*W+maxCol*GX)+'\" height=\"'+(20+maxRow*H+(maxRow-1)*GY)+'\" role=img>';edges.forEach(([a,b])=>{const p=pos[a],q=pos[b];svg+='<line x1=\"'+(p.x+W)+'\" y1=\"'+(p.y+H/2)+'\" x2=\"'+q.x+'\" y2=\"'+(q.y+H/2)+'\" stroke=\"#9ca3af\" stroke-width=\"1.5\" marker-end=\"url(#dag-arrow)\"/>';});svg+='<defs><marker id=dag-arrow markerWidth=8 markerHeight=8 refX=7 refY=3 orient=auto><path d=\"M0,0 L7,3 L0,6\" fill=\"#9ca3af\"/></marker></defs>';[...involved].forEach(id=>{const t=byId[id],p=pos[id],c=color[t.status]||\"#6b7280\";const raw=String(t.title||id);const line1=raw.slice(0,15);const line2=raw.length>15?raw.slice(15,29)+(raw.length>29?\"…\":\"\"):\"\";svg+='<a href=\"/task/'+encodeURIComponent(id)+'\"><g><rect x='+p.x+' y='+p.y+' width='+W+' height='+H+' rx=10 fill=\"none\" stroke=\"'+c+'\" stroke-width=\"2\"/><title>'+escHtml(raw)+'</title><text x='+(p.x+10)+' y='+(p.y+20)+' font-size=13 fill=\"currentColor\">'+escHtml(line1)+'</text>'+(line2?'<text x='+(p.x+10)+' y='+(p.y+38)+' font-size=13 fill=\"currentColor\">'+escHtml(line2)+'</text>':\"\")+'<text x='+(p.x+10)+' y='+(p.y+57)+' font-size=11 fill=\"'+c+'\">'+escHtml(t.status)+(t.claimed_by?\" · \"+escHtml(t.claimed_by):\"\")+'</text></g></a>';});box.innerHTML=dagNote+'<div style=\"overflow-x:auto;max-width:100%\">'+svg+\"</svg></div>\";}catch(e){box.innerHTML='<p class=muted>依赖图读取失败：'+escHtml(e.message)+\"</p>\";}}\nlet actLastSeq=0,actPolling=false;\nconst ACT_LABEL={task_created:\"派活\",task_claimed:\"领取\",task_done:\"完成\",task_failed:\"失败\",task_canceled:\"取消\",enroll_claimed:\"成员入驻\",enroll_revoked:\"撤销令牌\",worker_registered:\"成员注册\",input_required:\"待确认\",task_requeued:\"回收重派\",lock_claimed:\"占锁\",lock_released:\"放锁\",lock_conflict:\"锁冲突\",schedule_dispatched:\"定时派活\",worker_priority_set:\"设优先级\"};\nasync function pollActivity(){const box=document.getElementById(\"activity-list\");if(!box||actPolling||document.hidden)return;actPolling=true;try{const r=await fetch(\"/api/events?since=\"+actLastSeq+\"&limit=100\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const evs=(d.events||[]).filter(e=>e.seq>actLastSeq);if(evs.length){const empty=document.getElementById(\"activity-empty\");if(empty)empty.remove();box.insertAdjacentHTML(\"beforeend\",evs.map(e=>'<div style=\"display:flex;flex-wrap:wrap;gap:8px;padding:5px 0;border-bottom:1px solid var(--border)\"><span class=muted>'+escHtml(new Date(e.ts*1000).toLocaleTimeString())+'</span><span class=\"badge badge-blue\">'+escHtml(ACT_LABEL[e.type]||e.type)+'</span>'+(e.worker?'<span>'+escHtml(e.worker)+'</span>':\"\")+(e.task_id?'<a href=\"/task/'+encodeURIComponent(e.task_id)+'\">'+escHtml(e.task_id.slice(0,8))+'</a>':\"\")+'<span class=muted>'+escHtml(String((e.detail&&e.detail.title)||(e.detail&&e.detail.resource)||\"\").slice(0,60))+\"</span></div>\").join(\"\"));actLastSeq=Math.max(...evs.map(e=>e.seq));box.scrollTop=box.scrollHeight;}}catch(e){}actPolling=false;}\nasync function loadSchedules(){const box=document.getElementById(\"schedules-list\");if(!box)return;try{const r=await fetch(\"/api/schedules\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const list=d.schedules||[];box.innerHTML=list.length?'<div class=table-wrap><table class=data><thead><tr><th>标题<th>周期<th>定向<th>下次<th>已派<th>操作</thead><tbody>'+list.map(s=>'<tr><td>'+escHtml(s.title)+'<td>每 '+s.interval_minutes+' 分钟<td>'+escHtml(s.assigned_worker||\"公共池\")+'<td>'+escHtml(new Date(s.next_run_at*1000).toLocaleString())+'<td>'+s.run_count+'<td><button class=\"btn btn-sm\" data-sched-del=\"'+escHtml(s.id)+'\">删除</button></tr>').join(\"\")+\"</tbody></table></div>\":'<p class=muted>暂无定时派活。填标题/内容/周期分钟数创建，到点自动建任务（成员每分钟轮询，延迟约 1 分钟内）。</p>';box.querySelectorAll(\"[data-sched-del]\").forEach(b=>b.addEventListener(\"click\",async()=>{if(!confirm(\"删除这个定时派活？\"))return;await postJson(\"/api/schedules/delete\",{id:b.dataset.schedDel});loadSchedules();}));}catch(e){box.innerHTML='<p class=muted>定时派活读取失败：'+escHtml(e.message)+\"</p>\";}}\nasync function createSchedule(){const st=document.getElementById(\"sched-status\");const body={title:document.getElementById(\"sched-title\").value.trim(),prompt:document.getElementById(\"sched-prompt\").value.trim(),interval_minutes:Number(document.getElementById(\"sched-interval\").value),assigned_worker:document.getElementById(\"sched-target\").value.trim()};if(!body.title||!body.prompt||!Number.isInteger(body.interval_minutes)||body.interval_minutes<1){st.textContent=\"标题、内容、周期分钟数（≥1 整数）都要填\";return;}try{await postJson(\"/api/schedules\",body);st.textContent=\"定时派活已创建\";loadSchedules();}catch(e){st.textContent=\"创建失败：\"+e.message;}}\nloadLocks();loadDag();loadSchedules();pollActivity();setInterval(pollActivity,5000);document.addEventListener(\"visibilitychange\",()=>{if(!document.hidden)pollActivity();});\n" + "</script>" +
+        resultsHtml + chatHtml + dispatchHtml + concHtml + enrollHtml + "<section class=\"card page\" id=dag><h2 class=card-title><span data-zh=\"任务依赖图\" data-en=\"Task dependency graph\">任务依赖图</span>（上游完成下游才可领取，点节点看详情）</h2><div class=card-body><div class=row><button class=btn onclick=\"loadDag()\">刷新依赖图</button></div><div id=dag-box><p class=muted>读取中…</p></div></div></section><section class=\"card page\" id=activity><h2 class=card-title><span data-zh=\"实时活动\" data-en=\"Live activity\">实时活动</span>（每 5 秒增量追加，不整页刷新）</h2><div class=card-body><div id=activity-list style=\"max-height:60vh;overflow-y:auto;max-width:100%\"><p class=muted id=activity-empty>等待活动…</p></div><h3><span data-zh=\"定时派活\" data-en=\"Scheduled dispatch\">定时派活</span></h3><div style=\"display:flex;flex-wrap:wrap;gap:10px;align-items:end;max-width:100%\"><div class=field style=\"flex:1 1 160px;min-width:0\"><label for=sched-title>标题</label><input id=sched-title style=\"width:100%;box-sizing:border-box\"></div><div class=field style=\"flex:0 1 120px;min-width:0\"><label for=sched-interval>周期（分钟）</label><input id=sched-interval type=number min=1 max=10080 value=60 style=\"width:100%;box-sizing:border-box\"></div><div class=field style=\"flex:0 1 140px;min-width:0\"><label for=sched-target>定向成员（可空）</label><input id=sched-target placeholder=\"公共池\" style=\"width:100%;box-sizing:border-box\"></div></div><div class=field><label for=sched-prompt>任务内容</label><textarea id=sched-prompt rows=3 style=\"width:100%;box-sizing:border-box\"></textarea></div><div class=row><button class=\"btn btn-primary\" onclick=\"createSchedule()\">创建定时派活</button><span class=status id=sched-status></span></div><div id=schedules-list><p class=muted>读取中…</p></div></div></section>" + "<script>" + "async function loadLocks(){const box=document.getElementById(\"locks-list\");if(!box)return;try{const r=await fetch(\"/api/locks\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const locks=d.locks||[];box.innerHTML=locks.length?'<div class=table-wrap><table class=data><thead><tr><th>资源<th>占用者<th>关联任务<th>占用自<th>过期<th>操作</thead><tbody>'+locks.map(l=>'<tr><td>'+escHtml(l.resource)+'<td>'+escHtml(l.worker)+'<td>'+(l.task_id?'<a href=\"/task/'+encodeURIComponent(l.task_id)+'\">'+escHtml(l.task_id.slice(0,8))+'</a>':\"-\")+'<td>'+escHtml(new Date(l.claimed_at*1000).toLocaleString())+'<td>'+escHtml(new Date(l.expires_at*1000).toLocaleString())+'<td><button class=\"btn btn-sm\" data-lock-release=\"'+escHtml(l.resource)+'\" data-lock-worker=\"'+escHtml(l.worker)+'\">强制释放</button></tr>').join(\"\")+\"</tbody></table></div>\":'<p class=muted>暂无资源占用。成员编辑同一文件/资源前先 POST /api/locks/claim 占锁，冲突会回报占用者。</p>';box.querySelectorAll(\"[data-lock-release]\").forEach(b=>b.addEventListener(\"click\",()=>forceReleaseLock(b.dataset.lockRelease,b.dataset.lockWorker)));}catch(e){box.innerHTML='<p class=muted>占用表读取失败：'+escHtml(e.message)+\"</p>\";}}\nasync function forceReleaseLock(resource,worker){if(!confirm(\"强制释放 \"+resource+\"（占用者 \"+worker+\"）？\"))return;try{await postJson(\"/api/locks/release\",{resource,worker});loadLocks();}catch(e){alert(\"释放失败：\"+e.message);}}\nasync function loadDag(){const box=document.getElementById(\"dag-box\");if(!box)return;try{const r=await fetch(\"/api/tasks?include_terminal=1&limit=500\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const tasks=d.tasks||[];const byId={};tasks.forEach(t=>byId[t.id]=t);const edges=[];tasks.forEach(t=>(t.depends_on||[]).forEach(dep=>{if(byId[dep])edges.push([dep,t.id]);}));if(!tasks.length){box.innerHTML='<p class=muted>暂无任务。</p>';return;}const dagNote=edges.length?\"\":'<p class=muted>暂无依赖关系，下图为当前任务孤立节点。派活时填 depends_on（上游任务 id）即可连边：上游完成下游才可领取。</p>';const involved=new Set();edges.forEach(e=>{involved.add(e[0]);involved.add(e[1]);});tasks.forEach(t=>{if(![\"done\",\"failed\",\"canceled\"].includes(t.status))involved.add(t.id);});if(!involved.size)tasks.slice(0,20).forEach(t=>involved.add(t.id));const depth={};const calc=(id,seen)=>{if(depth[id]!=null)return depth[id];if(seen.has(id))return 0;seen.add(id);const deps=(byId[id].depends_on||[]).filter(x=>byId[x]);depth[id]=deps.length?Math.max(...deps.map(x=>calc(x,seen)))+1:0;return depth[id];};[...involved].forEach(id=>calc(id,new Set()));const cols={};[...involved].forEach(id=>{(cols[depth[id]]=cols[depth[id]]||[]).push(id);});const W=220,H=66,GX=70,GY=18;const maxCol=Math.max(...Object.keys(cols).map(Number));const maxRow=Math.max(...Object.values(cols).map(c=>c.length));const pos={};Object.entries(cols).forEach(([c,ids])=>ids.forEach((id,i)=>pos[id]={x:10+Number(c)*(W+GX),y:10+i*(H+GY)}));const color={done:\"#16a34a\",running:\"#2563eb\",pending:\"#d97706\",failed:\"#dc2626\",canceled:\"#6b7280\",input_required:\"#9333ea\"};let svg='<svg width=\"'+(20+(maxCol+1)*W+maxCol*GX)+'\" height=\"'+(20+maxRow*H+(maxRow-1)*GY)+'\" role=img>';edges.forEach(([a,b])=>{const p=pos[a],q=pos[b];svg+='<line x1=\"'+(p.x+W)+'\" y1=\"'+(p.y+H/2)+'\" x2=\"'+q.x+'\" y2=\"'+(q.y+H/2)+'\" stroke=\"#9ca3af\" stroke-width=\"1.5\" marker-end=\"url(#dag-arrow)\"/>';});svg+='<defs><marker id=dag-arrow markerWidth=8 markerHeight=8 refX=7 refY=3 orient=auto><path d=\"M0,0 L7,3 L0,6\" fill=\"#9ca3af\"/></marker></defs>';[...involved].forEach(id=>{const t=byId[id],p=pos[id],c=color[t.status]||\"#6b7280\";const raw=String(t.title||id);const line1=raw.slice(0,15);const line2=raw.length>15?raw.slice(15,29)+(raw.length>29?\"…\":\"\"):\"\";svg+='<a href=\"/task/'+encodeURIComponent(id)+'\"><g><rect x='+p.x+' y='+p.y+' width='+W+' height='+H+' rx=10 fill=\"none\" stroke=\"'+c+'\" stroke-width=\"2\"/><title>'+escHtml(raw)+'</title><text x='+(p.x+10)+' y='+(p.y+20)+' font-size=13 fill=\"currentColor\">'+escHtml(line1)+'</text>'+(line2?'<text x='+(p.x+10)+' y='+(p.y+38)+' font-size=13 fill=\"currentColor\">'+escHtml(line2)+'</text>':\"\")+'<text x='+(p.x+10)+' y='+(p.y+57)+' font-size=11 fill=\"'+c+'\">'+escHtml(t.status)+(t.claimed_by?\" · \"+escHtml(t.claimed_by):\"\")+'</text></g></a>';});box.innerHTML=dagNote+'<div style=\"overflow-x:auto;max-width:100%\">'+svg+\"</svg></div>\";}catch(e){box.innerHTML='<p class=muted>依赖图读取失败：'+escHtml(e.message)+\"</p>\";}}\nlet actLastSeq=0,actPolling=false;\nconst ACT_LABEL={task_created:\"派活\",task_claimed:\"领取\",task_done:\"完成\",task_failed:\"失败\",task_canceled:\"取消\",enroll_claimed:\"成员入驻\",enroll_revoked:\"撤销令牌\",worker_deleted:\"删除成员\",worker_registered:\"成员注册\",input_required:\"待确认\",task_requeued:\"回收重派\",lock_claimed:\"占锁\",lock_released:\"放锁\",lock_conflict:\"锁冲突\",schedule_dispatched:\"定时派活\",worker_priority_set:\"设优先级\"};\nasync function pollActivity(){const box=document.getElementById(\"activity-list\");if(!box||actPolling||document.hidden)return;actPolling=true;try{const r=await fetch(\"/api/events?since=\"+actLastSeq+\"&limit=100\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const evs=(d.events||[]).filter(e=>e.seq>actLastSeq);if(evs.length){const empty=document.getElementById(\"activity-empty\");if(empty)empty.remove();box.insertAdjacentHTML(\"beforeend\",evs.map(e=>'<div style=\"display:flex;flex-wrap:wrap;gap:8px;padding:5px 0;border-bottom:1px solid var(--border)\"><span class=muted>'+escHtml(new Date(e.ts*1000).toLocaleTimeString())+'</span><span class=\"badge badge-blue\">'+escHtml(ACT_LABEL[e.type]||e.type)+'</span>'+(e.worker?'<span>'+escHtml(e.worker)+'</span>':\"\")+(e.task_id?'<a href=\"/task/'+encodeURIComponent(e.task_id)+'\">'+escHtml(e.task_id.slice(0,8))+'</a>':\"\")+'<span class=muted>'+escHtml(String((e.detail&&e.detail.title)||(e.detail&&e.detail.resource)||\"\").slice(0,60))+\"</span></div>\").join(\"\"));actLastSeq=Math.max(...evs.map(e=>e.seq));box.scrollTop=box.scrollHeight;}}catch(e){}actPolling=false;}\nasync function loadSchedules(){const box=document.getElementById(\"schedules-list\");if(!box)return;try{const r=await fetch(\"/api/schedules\");const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);const list=d.schedules||[];box.innerHTML=list.length?'<div class=table-wrap><table class=data><thead><tr><th>标题<th>周期<th>定向<th>下次<th>已派<th>操作</thead><tbody>'+list.map(s=>'<tr><td>'+escHtml(s.title)+'<td>每 '+s.interval_minutes+' 分钟<td>'+escHtml(s.assigned_worker||\"公共池\")+'<td>'+escHtml(new Date(s.next_run_at*1000).toLocaleString())+'<td>'+s.run_count+'<td><button class=\"btn btn-sm\" data-sched-del=\"'+escHtml(s.id)+'\">删除</button></tr>').join(\"\")+\"</tbody></table></div>\":'<p class=muted>暂无定时派活。填标题/内容/周期分钟数创建，到点自动建任务（成员每分钟轮询，延迟约 1 分钟内）。</p>';box.querySelectorAll(\"[data-sched-del]\").forEach(b=>b.addEventListener(\"click\",async()=>{if(!confirm(\"删除这个定时派活？\"))return;await postJson(\"/api/schedules/delete\",{id:b.dataset.schedDel});loadSchedules();}));}catch(e){box.innerHTML='<p class=muted>定时派活读取失败：'+escHtml(e.message)+\"</p>\";}}\nasync function createSchedule(){const st=document.getElementById(\"sched-status\");const body={title:document.getElementById(\"sched-title\").value.trim(),prompt:document.getElementById(\"sched-prompt\").value.trim(),interval_minutes:Number(document.getElementById(\"sched-interval\").value),assigned_worker:document.getElementById(\"sched-target\").value.trim()};if(!body.title||!body.prompt||!Number.isInteger(body.interval_minutes)||body.interval_minutes<1){st.textContent=\"标题、内容、周期分钟数（≥1 整数）都要填\";return;}try{await postJson(\"/api/schedules\",body);st.textContent=\"定时派活已创建\";loadSchedules();}catch(e){st.textContent=\"创建失败：\"+e.message;}}\nloadLocks();loadDag();loadSchedules();pollActivity();setInterval(pollActivity,5000);document.addEventListener(\"visibilitychange\",()=>{if(!document.hidden)pollActivity();});\n" + "</script>" +
         `<section class="card page" id=events><h2 class=card-title><span data-zh="事件 Trace" data-en="Event trace">事件 Trace</span>（最近100条，点任务看事件链）</h2><div class=card-body>` +
         `<div class=table-wrap><table class=data><thead><tr><th>#<th>事件<th>任务<th>执行者<th>详情</thead><tbody>${evRows}</tbody></table></div>` +
         `<details><summary>汇总报告（Markdown）</summary>` +
